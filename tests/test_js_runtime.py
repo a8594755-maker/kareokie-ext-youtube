@@ -144,7 +144,8 @@ class Runtime(unittest.TestCase):
 
     def test_our_deno_broken_later_is_downloaded_again(self):
         path = main.ensure_js_runtime()
-        with patch.object(main, "_exe_version", side_effect=[(), (2, 9, 8)]):
+        # (broken until it is fetched again)
+        with patch.object(main, "_exe_version", side_effect=lambda p: (2, 9, 8) if self.fetch.call_count > 1 else ()):
             self.assertEqual(main.ensure_js_runtime(), path)
         self.assertEqual(self.fetch.call_count, 2)
 
@@ -183,6 +184,45 @@ class Runtime(unittest.TestCase):
             self.assertEqual(main.ensure_js_runtime(lambda pct, text: said.append(text)), str(self.deno()))
         self.assertEqual(len(said), 1)
         self.fetch.assert_not_called()
+
+    def test_the_other_import_finishing_first_is_noticed(self):
+        real = main._take_lock
+
+        def just_finished(root):
+            self.deno().parent.mkdir(parents=True, exist_ok=True)
+            self.deno().write_bytes(b"runtime")
+            return real(root)
+        with patch.object(main, "_take_lock", side_effect=just_finished):
+            self.assertEqual(main.ensure_js_runtime(), str(self.deno()))
+        self.fetch.assert_not_called()
+        self.assertEqual(os.listdir(self.data / "deno"), [main.DENO_VERSION])
+
+    def test_an_old_failure_does_not_end_the_waiting(self):
+        root = self.data / "deno"
+        root.mkdir(parents=True)
+        for name in (".lock", ".failed"):
+            (root / name).touch()
+        old = time.time() - main.RECHECK_AFTER_ERROR_SEC - 1
+        os.utime(root / ".failed", (old, old))
+        turns = []
+
+        def turn(seconds, cancel):
+            turns.append(1)
+            if len(turns) == 3:
+                self.deno().parent.mkdir()
+                self.deno().write_bytes(b"runtime")
+        with patch.object(main, "_wait", side_effect=turn):
+            self.assertEqual(main.ensure_js_runtime(), str(self.deno()))
+        self.assertEqual(len(turns), 3)
+
+    def test_what_a_killed_download_left_goes_and_a_running_one_stays(self):
+        root = self.data / "deno"
+        for name in ("2.0.0", "2.9.8.1.tmp", "2.9.8.2.tmp"):
+            (root / name).mkdir(parents=True)
+        old = time.time() - main.LOCK_STALE_SEC - 1
+        os.utime(root / "2.9.8.1.tmp", (old, old))
+        main.ensure_js_runtime()
+        self.assertEqual(sorted(os.listdir(root)), [main.DENO_VERSION, "2.9.8.2.tmp"])
 
     def test_an_endless_answer_is_cut_off(self):
         with patch.object(main, "DENO_MAX_BYTES", 10):
@@ -247,6 +287,11 @@ class Versions(unittest.TestCase):
             open(empty, "wb").close()
             self.assertEqual(main._exe_version(empty), ())
             self.assertEqual(main._exe_version(os.path.join(folder, "none.exe")), ())
+        main._exe_versions.clear()
+        with patch.object(main.subprocess, "run", side_effect=main.subprocess.TimeoutExpired("node", 15)) as run:
+            for _ in range(3):
+                self.assertEqual(main._exe_version(sys.executable), ())
+            self.assertEqual(run.call_count, 1)  # one that hangs costs its 15 s once
         with patch.object(main.subprocess, "run") as run:
             run.return_value.returncode, run.return_value.stdout = 1, "error 2.9.8"
             main._exe_versions.clear()

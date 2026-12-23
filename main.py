@@ -435,12 +435,14 @@ def _exe_version(path: str) -> Tuple[int, ...]:
         st = os.stat(path)
         key = (path, st.st_size, st.st_mtime_ns)
         if key not in _exe_versions:
+            _exe_versions[key] = ()  # one that hangs or can't be started is not tried again in this call
             # (not started in the song folder, where Windows would look for its libraries)
             done = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=15,
                                   cwd=os.path.dirname(path), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             m = re.search(r"\d+(?:\.\d+)+", done.stdout or "") if done.returncode == 0 else None
-            _exe_versions[key] = _vtuple(m.group(0)) if m else ()
+            if m:
+                _exe_versions[key] = _vtuple(m.group(0))
         return _exe_versions[key]
     except (OSError, ValueError, subprocess.SubprocessError):
         return ()
@@ -457,25 +459,24 @@ def _mac_runtimes() -> Dict[str, str]:
     for name in JS_MIN_VERSIONS:
         for d in dirs:
             exe = os.path.join(d, name)
-            if os.path.isfile(exe) and os.access(exe, os.X_OK) and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
+            if Path(exe).is_absolute() and os.path.isfile(exe) and os.access(exe, os.X_OK) \
+                    and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
                 found[name] = exe
                 break
     return found
 
 
 def _path_runtimes() -> Dict[str, str]:
-    """deno / node / bun on PATH that run and are new enough for yt-dlp: name -> path."""
-    found: Dict[str, str] = {}
+    """The first of deno / node / bun on PATH that runs and is new enough for yt-dlp: name -> path."""
     suffix = ".exe" if sys.platform == "win32" else ""
-    dirs = [d.strip().strip('"') for d in os.environ.get("PATH", "").split(os.pathsep)]
+    dirs = dict.fromkeys(d.strip().strip('"') for d in os.environ.get("PATH", "").split(os.pathsep))
     for name in JS_MIN_VERSIONS:
         for d in dirs:
             exe = os.path.join(d, name + suffix)
             # an absolute folder only: a relative one would be looked up in the song folder
             if Path(exe).is_absolute() and os.path.isfile(exe) and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
-                found[name] = exe
-                break
-    return found
+                return {name: exe}
+    return {}
 
 
 def _found_runtimes() -> Dict[str, str]:
@@ -520,10 +521,14 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
         return None
     root = os.path.join(data, "deno")
     failed = os.path.join(root, ".failed")
+
+    def failed_lately() -> bool:  # (offline?) don't fetch 40 MB on every import
+        return os.path.isfile(failed) and time.time() - os.path.getmtime(failed) < RECHECK_AFTER_ERROR_SEC
+
     try:
         os.makedirs(root, exist_ok=True)
-        if os.path.isfile(failed) and time.time() - os.path.getmtime(failed) < RECHECK_AFTER_ERROR_SEC:
-            return None  # the last download failed a moment ago (offline?): don't fetch 40 MB on every import
+        if failed_lately():
+            return None
         lock = _take_lock(root)
         end = time.monotonic() + DENO_TIMEOUT_SEC
         while lock is None:  # another import is downloading it right now
@@ -537,47 +542,71 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
             if progress is not None:
                 progress(None, _text("deno-wait"))
             _wait(DENO_PROGRESS_EVERY_SEC, cancel)
-            if _own_deno() or os.path.isfile(failed):
+            if _own_deno() or failed_lately():
                 return _own_deno()
             lock = _take_lock(root)
+        if _own_deno() or failed_lately():  # the other import finished just before this one got the lock
+            _remove(lock)
+            return _own_deno()
     except OSError as exc:  # the data folder can't be written
         print(f"[deno] download skipped: {exc}")
         return None
     tmp = os.path.join(root, f"{DENO_VERSION}.{os.getpid()}.tmp")
-    ok = False
+    broken = False
     try:
+        with open(lock, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
         exe = _fetch_deno(spec, tmp, lock, progress, cancel)
         target = os.path.join(root, DENO_VERSION)
-        shutil.rmtree(target, ignore_errors=True)
+        for wait in (0.5, 1, 0):  # a broken copy a virus scanner still holds
+            shutil.rmtree(target, ignore_errors=True)
+            if not os.path.exists(target):
+                break
+            _wait(wait, cancel)
         _replace_update_file(tmp, target, (0.2, 0.5, 1))
-        ok = True
         for name in os.listdir(root):  # older pinned versions, and what a killed download left
             path = os.path.join(root, name)
-            if os.path.isdir(path) and name != DENO_VERSION:
+            if name == DENO_VERSION or ".tmp" in name and time.time() - os.path.getmtime(path) < LOCK_STALE_SEC:
+                continue
+            if os.path.isdir(path):
                 shutil.rmtree(path, ignore_errors=True)
+            elif name.endswith(".zip"):
+                _remove(path)
         print(f"[deno] installed {DENO_VERSION}")
         return os.path.join(target, os.path.basename(exe))
     except Exception as exc:  # noqa: BLE001 - offline, GitHub down, blocked, disk full…: yt-dlp goes on without a runtime
         if "cancel" in type(exc).__name__.lower():
-            ok = True  # the user cancelled the import (the app's cancel()): the next one may try again
-            raise
+            raise  # the user cancelled the import (the app's cancel()): the next one may try again
+        if _own_deno():
+            return _own_deno()  # it is in place: only the tidying up failed
+        broken = True
         print(f"[deno] download skipped: {exc}")
         return None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
-        try:
-            if ok:
-                if os.path.isfile(failed):
-                    os.remove(failed)
-            else:
+        _remove(tmp + ".zip")
+        if broken:
+            try:
                 with open(failed, "w", encoding="utf-8"):
                     pass
-        except OSError:
-            pass
+            except OSError:
+                pass
+        else:
+            _remove(failed)
         try:
-            os.remove(lock)
+            with open(lock, encoding="utf-8") as f:
+                mine = f.read() in ("", str(os.getpid()))
         except OSError:
-            pass
+            mine = not os.path.getsize(lock) if os.path.isfile(lock) else False
+        if mine:  # not one another import took after this one slept for long
+            _remove(lock)
+
+
+def _remove(path: str) -> None:
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _fetch_deno(spec: Tuple[str, str], tmp: str, lock: str, progress: Optional[Callable[..., None]],
@@ -588,7 +617,7 @@ def _fetch_deno(spec: Tuple[str, str], tmp: str, lock: str, progress: Optional[C
         progress(None, _text("deno", version=DENO_VERSION, done=0))
     shutil.rmtree(tmp, ignore_errors=True)
     os.makedirs(tmp)
-    archive = os.path.join(tmp, "deno.zip")
+    archive = tmp + ".zip"
     digest = hashlib.sha256()
     started = said = time.monotonic()
     got = 0
@@ -621,7 +650,6 @@ def _fetch_deno(spec: Tuple[str, str], tmp: str, lock: str, progress: Optional[C
     exe = os.path.join(tmp, DENO_EXE)
     with zipfile.ZipFile(archive) as z, z.open(DENO_EXE) as src, open(exe, "wb") as dst:
         shutil.copyfileobj(src, dst)
-    os.remove(archive)
     if sys.platform == "darwin":
         os.chmod(exe, 0o755)
         _no_quarantine(tmp)
