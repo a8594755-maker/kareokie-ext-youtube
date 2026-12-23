@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.9 — unreleased
+## 1.0.9 — 2026-12-23
 
 - Windows: downloads with a YouTube sign-in work without anything to install. They need a JavaScript runtime, and only
   the Mac version fetched one; on a PC without deno, Node.js or Bun every signed-in import ended with "Requested
