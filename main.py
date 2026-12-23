@@ -597,7 +597,7 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
             with open(lock, encoding="utf-8") as f:
                 mine = f.read() in ("", str(os.getpid()))
         except OSError:
-            mine = not os.path.getsize(lock) if os.path.isfile(lock) else False
+            mine = False
         if mine:  # not one another import took after this one slept for long
             _remove(lock)
 
