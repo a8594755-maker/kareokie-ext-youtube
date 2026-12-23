@@ -5,7 +5,8 @@
 - Windows: downloads with a YouTube sign-in work without anything to install. They need a JavaScript runtime, and only
   the Mac version fetched one; on a PC without deno, Node.js or Bun every signed-in import ended with "Requested
   format is not available". The first import now downloads deno 2.9.8 (about 41 MB, from its GitHub release, SHA-256
-  checked) into the extension's data folder. A runtime already on PATH that is new enough is used instead.
+  checked) into the extension's data folder. A runtime already on PATH that is new enough is used instead. yt-dlp no
+  longer looks for one by name, which on Windows started in the song folder.
 - The deno download reports its progress every few seconds, so the app no longer takes a slow one for a stall.
 - "HTTP 403" and a missing runtime have messages of their own instead of "YouTube changed something". An error code
   ends in `.nojs` when there was no runtime (`changed.format.nojs`).

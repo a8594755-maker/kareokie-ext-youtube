@@ -48,8 +48,6 @@ class Runtime(unittest.TestCase):
         patch.dict(main.os.environ, {"PATH": str(self.bin)}).start()
         self.versions = {}
         patch.object(main, "_exe_version", side_effect=self.version).start()
-        main._path_found.clear()
-        self.addCleanup(main._path_found.clear)
         self.serve(archive())
 
     def version(self, path):
@@ -59,13 +57,12 @@ class Runtime(unittest.TestCase):
     def serve(self, data, sha256=None):
         url = "https://example.invalid/deno.zip"
         patch.object(main, "DENO_DOWNLOADS", {
-            ("win32", "AMD64"): (url, sha256 or hashlib.sha256(data).hexdigest())}).start()
+            ("win32", "amd64"): (url, sha256 or hashlib.sha256(data).hexdigest())}).start()
         self.fetch = patch.object(main.urllib.request, "urlopen", side_effect=lambda *a, **k: io.BytesIO(data)).start()
 
     def install(self, name, version):
         (self.bin / name).write_bytes(b"x")
         self.versions[name] = version
-        main._path_found.clear()
 
     def deno(self):
         return self.data / "deno" / main.DENO_VERSION / "deno.exe"
@@ -142,6 +139,76 @@ class Runtime(unittest.TestCase):
         with patch.object(main.os, "replace", side_effect=busy), patch.object(main.time, "sleep"):
             self.assertEqual(main.ensure_js_runtime(), str(self.deno()))
 
+    def test_yt_dlp_never_looks_for_a_runtime_by_name(self):
+        self.assertEqual(main._js_runtimes(), {})  # by name it would start in the song folder
+
+    def test_our_deno_broken_later_is_downloaded_again(self):
+        path = main.ensure_js_runtime()
+        with patch.object(main, "_exe_version", side_effect=[(), (2, 9, 8)]):
+            self.assertEqual(main.ensure_js_runtime(), path)
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_our_deno_blocked_leaves_the_users_own(self):
+        main.ensure_js_runtime()
+        self.install("deno.exe", (2, 9, 9))
+        with patch.object(main, "_exe_version", side_effect=lambda p: (2, 9, 9) if str(self.bin) in p else ()):
+            self.assertEqual(main.ensure_js_runtime(), str(self.bin / "deno.exe"))
+
+    def test_a_folder_that_cannot_be_written_never_stops_an_import(self):
+        with patch.object(main.os, "makedirs", side_effect=PermissionError):
+            self.assertIsNone(main.ensure_js_runtime())
+        with patch.object(main, "_take_lock", return_value=None), patch.object(main, "_wait") as wait:
+            self.assertIsNone(main.ensure_js_runtime())
+            wait.assert_not_called()
+        real = open
+
+        def full(path, mode="r", *a, **k):
+            if "w" in mode:
+                raise OSError(28, "No space left on device")
+            return real(path, mode, *a, **k)
+        with patch("builtins.open", side_effect=full):
+            self.assertIsNone(main.ensure_js_runtime())
+        self.assertEqual(os.listdir(self.data / "deno"), [])
+
+    def test_an_import_waits_for_the_one_that_downloads(self):
+        root = self.data / "deno"
+        root.mkdir(parents=True)
+        (root / ".lock").touch()
+
+        def other_finishes(seconds, cancel):
+            (root / main.DENO_VERSION).mkdir()
+            self.deno().write_bytes(b"runtime")
+        said = []
+        with patch.object(main, "_wait", side_effect=other_finishes):
+            self.assertEqual(main.ensure_js_runtime(lambda pct, text: said.append(text)), str(self.deno()))
+        self.assertEqual(len(said), 1)
+        self.fetch.assert_not_called()
+
+    def test_an_endless_answer_is_cut_off(self):
+        with patch.object(main, "DENO_MAX_BYTES", 10):
+            self.assertIsNone(main.ensure_js_runtime())
+        self.assertEqual(os.listdir(self.data / "deno"), [".failed"])
+
+    def test_the_mac_gets_its_own_file(self):
+        self.serve(archive("deno"))
+        with patch.object(main.sys, "platform", "darwin"), patch.object(main.platform, "machine", return_value="arm64"), \
+             patch.object(main, "DENO_EXE", "deno"), patch.object(main, "_mac_runtimes", return_value={}), \
+             patch.dict(main.DENO_DOWNLOADS, {("darwin", "arm64"): main.DENO_DOWNLOADS[("win32", "amd64")]}), \
+             patch.object(main, "_no_quarantine") as unmarked:
+            self.assertEqual(main.ensure_js_runtime(), str(self.deno().with_name("deno")))
+            unmarked.assert_called_once()
+
+    def test_every_message_fits_the_app_and_every_code_too(self):
+        for machine in ("AMD64", "x86"):
+            for lang in main.MESSAGES["changed"]:
+                with self.subTest(machine=machine, lang=lang), patch.object(main, "_lang", return_value=lang), \
+                     patch.object(main.platform, "machine", return_value=machine):
+                    err = main.readable_error("changed", RuntimeError(NO_FORMAT))
+                    self.assertLess(len(str(err)), 380)
+                    self.assertEqual("deno" in str(err), machine == "AMD64")
+        for _, code in main._CHANGED_CODES:
+            self.assertRegex(code + ".nojs", r"^[a-z][a-z0-9_.-]{0,39}$")
+
     def test_other_computers_are_left_alone(self):
         with patch.object(main.platform, "machine", return_value="x86"):
             self.assertIsNone(main.ensure_js_runtime())
@@ -172,9 +239,25 @@ class Runtime(unittest.TestCase):
                 self.assertNotEqual(said, str(main.readable_error("changed", RuntimeError(NO_FORMAT))))
 
 
+class Versions(unittest.TestCase):
+    def test_a_program_counts_only_when_it_runs(self):
+        self.assertEqual(main._exe_version(sys.executable), sys.version_info[:3])
+        with tempfile.TemporaryDirectory() as folder:
+            empty = os.path.join(folder, "deno.exe")
+            open(empty, "wb").close()
+            self.assertEqual(main._exe_version(empty), ())
+            self.assertEqual(main._exe_version(os.path.join(folder, "none.exe")), ())
+        with patch.object(main.subprocess, "run") as run:
+            run.return_value.returncode, run.return_value.stdout = 1, "error 2.9.8"
+            main._exe_versions.clear()
+            self.assertEqual(main._exe_version(sys.executable), ())
+            self.assertEqual(run.call_args.kwargs["cwd"], os.path.dirname(sys.executable))
+        main._exe_versions.clear()
+
+
 class Pins(unittest.TestCase):
     def test_every_download_is_a_release_with_a_checksum(self):
-        self.assertEqual(set(main.DENO_DOWNLOADS), {("darwin", "arm64"), ("win32", "AMD64"), ("win32", "ARM64")})
+        self.assertEqual(set(main.DENO_DOWNLOADS), {("darwin", "arm64"), ("win32", "amd64"), ("win32", "arm64")})
         for url, sha256 in main.DENO_DOWNLOADS.values():
             self.assertTrue(url.startswith(f"https://github.com/denoland/deno/releases/download/v{main.DENO_VERSION}/"))
             self.assertRegex(sha256, r"^[0-9a-f]{64}$")

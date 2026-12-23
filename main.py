@@ -35,6 +35,7 @@ import tempfile
 import time
 import urllib.request
 import zipfile
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 SUBTITLE_LANGS = ["zh-TW", "zh-Hant", "zh-HK", "zh-CN", "zh", "yue", "yue-HK", "nan", "nan-TW", "ja", "ko", "en"]
@@ -394,22 +395,23 @@ def update_yt_dlp(progress: Optional[Callable[..., None]] = None, after_error: b
 # ---------------------------------------------------------------------------
 
 DENO_VERSION = "2.9.8"
-DENO_DOWNLOADS = {  # (sys.platform, platform.machine()) -> (url, sha256 of the zip)
+DENO_DOWNLOADS = {  # (sys.platform, platform.machine() in lower case) -> (url, sha256 of the zip)
     ("darwin", "arm64"): (
         f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-aarch64-apple-darwin.zip",
         "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e",
     ),
-    ("win32", "AMD64"): (
+    ("win32", "amd64"): (
         f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-x86_64-pc-windows-msvc.zip",
         "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf",
     ),
-    ("win32", "ARM64"): (
+    ("win32", "arm64"): (
         f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-aarch64-pc-windows-msvc.zip",
         "b413b92b735b50c198e8fe3b85af1aa50e29d5f72e229aab701d132286e14cef",
     ),
 }
 DENO_EXE = "deno.exe" if sys.platform == "win32" else "deno"
 DENO_PROGRESS_EVERY_SEC = 5  # the app stops an import that says nothing for 6 minutes
+DENO_MAX_BYTES = 128 << 20
 DENO_TIMEOUT_SEC = 900
 # the oldest versions yt-dlp accepts (yt_dlp/utils/_jsruntime.py)
 JS_MIN_VERSIONS = {"deno": (2, 3, 0), "node": (22, 0, 0), "bun": (1, 2, 11)}
@@ -418,21 +420,30 @@ MAC_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "~/.den
 
 
 def _own_deno() -> Optional[str]:
+    """The deno this extension downloaded, when it runs (a virus scanner can empty or block it later)."""
     data = _context.get("dataDir")
     exe = os.path.join(data, "deno", DENO_VERSION, DENO_EXE) if data else ""
-    return exe if exe and os.path.isfile(exe) and os.access(exe, os.X_OK) else None
+    return exe if exe and os.path.isfile(exe) and _exe_version(exe) >= JS_MIN_VERSIONS["deno"] else None
+
+
+_exe_versions: Dict[Tuple[str, int, int], Tuple[int, ...]] = {}  # (path, size, mtime) -> version: each check runs it
 
 
 def _exe_version(path: str) -> Tuple[int, ...]:
     """`<runtime> --version` as a tuple: deno 2.9.8 …, v24.11.1, 1.2.11 (() when it doesn't run)."""
     try:
-        out = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, errors="replace", timeout=15,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-    except (OSError, subprocess.SubprocessError):
+        st = os.stat(path)
+        key = (path, st.st_size, st.st_mtime_ns)
+        if key not in _exe_versions:
+            # (not started in the song folder, where Windows would look for its libraries)
+            done = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL, text=True, errors="replace", timeout=15,
+                                  cwd=os.path.dirname(path), creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            m = re.search(r"\d+(?:\.\d+)+", done.stdout or "") if done.returncode == 0 else None
+            _exe_versions[key] = _vtuple(m.group(0)) if m else ()
+        return _exe_versions[key]
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ()
-    m = re.search(r"\d+(?:\.\d+)+", out or "")
-    return _vtuple(m.group(0)) if m else ()
 
 
 def _mac_runtimes() -> Dict[str, str]:
@@ -452,23 +463,19 @@ def _mac_runtimes() -> Dict[str, str]:
     return found
 
 
-_path_found: Dict[str, Dict[str, str]] = {}  # PATH -> what _path_runtimes() found (each check starts a program)
-
-
 def _path_runtimes() -> Dict[str, str]:
     """deno / node / bun on PATH that run and are new enough for yt-dlp: name -> path."""
-    path = os.environ.get("PATH", "")
-    if path not in _path_found:
-        found: Dict[str, str] = {}
-        suffix = ".exe" if sys.platform == "win32" else ""
-        for name in JS_MIN_VERSIONS:
-            for d in path.split(os.pathsep):
-                exe = os.path.join(d.strip('"'), name + suffix)
-                if os.path.isabs(exe) and os.path.isfile(exe) and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
-                    found[name] = exe
-                    break
-        _path_found[path] = found
-    return dict(_path_found[path])
+    found: Dict[str, str] = {}
+    suffix = ".exe" if sys.platform == "win32" else ""
+    dirs = [d.strip().strip('"') for d in os.environ.get("PATH", "").split(os.pathsep)]
+    for name in JS_MIN_VERSIONS:
+        for d in dirs:
+            exe = os.path.join(d, name + suffix)
+            # an absolute folder only: a relative one would be looked up in the song folder
+            if Path(exe).is_absolute() and os.path.isfile(exe) and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
+                found[name] = exe
+                break
+    return found
 
 
 def _found_runtimes() -> Dict[str, str]:
@@ -481,12 +488,10 @@ def _has_js_runtime() -> bool:
 
 
 def _js_runtimes() -> Dict[str, Dict[str, str]]:
-    """yt-dlp's `js_runtimes`, with the paths found (none: yt-dlp looks once more itself)."""
+    """yt-dlp's `js_runtimes`, always with a path: without one yt-dlp looks by name, and on Windows that starts with the
+    current folder (the song's). None found: {}."""
     own = _own_deno()
-    found = _found_runtimes()
-    if own:
-        found["deno"] = own
-    return {name: {"path": path} for name, path in found.items()} or {"deno": {}, "node": {}, "bun": {}}
+    return {name: {"path": path} for name, path in ({"deno": own} if own else _found_runtimes()).items()}
 
 
 def _no_quarantine(path: str) -> None:
@@ -495,11 +500,16 @@ def _no_quarantine(path: str) -> None:
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
 
 
+def _deno_download() -> Optional[Tuple[str, str]]:
+    """(url, sha256) of the pinned deno for this computer, or None when there is none for it."""
+    return DENO_DOWNLOADS.get((sys.platform, platform.machine().lower()))
+
+
 def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
                       cancel: Optional[Callable[[], None]] = None) -> Optional[str]:
     """The path of a JavaScript runtime yt-dlp accepts, downloading the pinned deno when there's none.
     Never fails an import (None: yt-dlp goes on without one)."""
-    spec = DENO_DOWNLOADS.get((sys.platform, platform.machine()))
+    spec = _deno_download()
     data = _context.get("dataDir")
     if not _bundled_version():
         return None  # a development / test setup (no yt-dlp of our own) is left alone
@@ -509,80 +519,118 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
     if not spec or not data:
         return None
     root = os.path.join(data, "deno")
-    os.makedirs(root, exist_ok=True)
     failed = os.path.join(root, ".failed")
     try:
-        if time.time() - os.path.getmtime(failed) < RECHECK_AFTER_ERROR_SEC:
+        os.makedirs(root, exist_ok=True)
+        if os.path.isfile(failed) and time.time() - os.path.getmtime(failed) < RECHECK_AFTER_ERROR_SEC:
             return None  # the last download failed a moment ago (offline?): don't fetch 40 MB on every import
-    except OSError:
-        pass
-    lock = _take_lock(root)
-    if lock is None:
-        return None  # another call is downloading it right now
-    url, sha256 = spec
-    tmp = os.path.join(root, DENO_VERSION + ".tmp")
+        lock = _take_lock(root)
+        end = time.monotonic() + DENO_TIMEOUT_SEC
+        while lock is None:  # another import is downloading it right now
+            if time.monotonic() > end:
+                return None
+            if not os.path.exists(os.path.join(root, ".lock")):  # just freed, or the folder can't be written
+                lock = _take_lock(root)
+                if lock is None and not os.path.exists(os.path.join(root, ".lock")):
+                    return None
+                continue
+            if progress is not None:
+                progress(None, _text("deno-wait"))
+            _wait(DENO_PROGRESS_EVERY_SEC, cancel)
+            if _own_deno() or os.path.isfile(failed):
+                return _own_deno()
+            lock = _take_lock(root)
+    except OSError as exc:  # the data folder can't be written
+        print(f"[deno] download skipped: {exc}")
+        return None
+    tmp = os.path.join(root, f"{DENO_VERSION}.{os.getpid()}.tmp")
+    ok = False
     try:
-        if progress is not None:
-            progress(None, _text("deno", version=DENO_VERSION, done=0))
-        shutil.rmtree(tmp, ignore_errors=True)
-        os.makedirs(tmp)
-        archive = os.path.join(tmp, "deno.zip")
-        digest = hashlib.sha256()
-        started = said = time.time()
-        got = 0
-        req = urllib.request.Request(url, headers={"User-Agent": "kareokie-ext-youtube"})
-        with urllib.request.urlopen(req, timeout=30) as r, open(archive, "wb") as f:
-            while True:
-                if cancel is not None:
-                    cancel()
-                if time.time() - started > DENO_TIMEOUT_SEC:
-                    raise TimeoutError(f"took longer than {DENO_TIMEOUT_SEC} s")
-                chunk = r.read(1 << 18)
-                if not chunk:
-                    break
-                digest.update(chunk)
-                f.write(chunk)
-                got += len(chunk)
-                if progress is not None and time.time() - said >= DENO_PROGRESS_EVERY_SEC:
-                    said = time.time()
-                    progress(None, _text("deno", version=DENO_VERSION, done=got // 1_000_000))
-        if digest.hexdigest() != sha256:
-            raise ValueError(f"{url}: SHA-256 {digest.hexdigest()} is not the pinned {sha256}")
-        exe = os.path.join(tmp, DENO_EXE)
-        with zipfile.ZipFile(archive) as z, z.open(DENO_EXE) as src, open(exe, "wb") as dst:
-            shutil.copyfileobj(src, dst)
-        os.remove(archive)
-        if sys.platform == "darwin":
-            os.chmod(exe, 0o755)
-            _no_quarantine(tmp)
-        if _exe_version(exe) < JS_MIN_VERSIONS["deno"]:
-            raise RuntimeError("the downloaded deno doesn't run")
+        exe = _fetch_deno(spec, tmp, lock, progress, cancel)
         target = os.path.join(root, DENO_VERSION)
         shutil.rmtree(target, ignore_errors=True)
-        _replace_update_file(tmp, target, (0.2, 0.5, 1, 2))
-        for name in os.listdir(root):  # older pinned versions
+        _replace_update_file(tmp, target, (0.2, 0.5, 1))
+        ok = True
+        for name in os.listdir(root):  # older pinned versions, and what a killed download left
             path = os.path.join(root, name)
             if os.path.isdir(path) and name != DENO_VERSION:
                 shutil.rmtree(path, ignore_errors=True)
-        try:
-            os.remove(failed)
-        except OSError:
-            pass
         print(f"[deno] installed {DENO_VERSION}")
-        return os.path.join(target, DENO_EXE)
-    except Exception as exc:  # noqa: BLE001 - offline, GitHub down…: yt-dlp goes on without a runtime
+        return os.path.join(target, os.path.basename(exe))
+    except Exception as exc:  # noqa: BLE001 - offline, GitHub down, blocked, disk full…: yt-dlp goes on without a runtime
         if "cancel" in type(exc).__name__.lower():
-            raise  # the user cancelled the import (the app's cancel())
+            ok = True  # the user cancelled the import (the app's cancel()): the next one may try again
+            raise
         print(f"[deno] download skipped: {exc}")
-        with open(failed, "w", encoding="utf-8"):
-            pass
         return None
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try:
+            if ok:
+                if os.path.isfile(failed):
+                    os.remove(failed)
+            else:
+                with open(failed, "w", encoding="utf-8"):
+                    pass
+        except OSError:
+            pass
+        try:
             os.remove(lock)
         except OSError:
             pass
+
+
+def _fetch_deno(spec: Tuple[str, str], tmp: str, lock: str, progress: Optional[Callable[..., None]],
+                cancel: Optional[Callable[[], None]]) -> str:
+    """The pinned deno in `tmp`, checked and running, alone in there. Raises when anything is wrong with it."""
+    url, sha256 = spec
+    if progress is not None:
+        progress(None, _text("deno", version=DENO_VERSION, done=0))
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    archive = os.path.join(tmp, "deno.zip")
+    digest = hashlib.sha256()
+    started = said = time.monotonic()
+    got = 0
+    req = urllib.request.Request(url, headers={"User-Agent": "kareokie-ext-youtube"})
+    with _cancellable(lambda: urllib.request.urlopen(req, timeout=30), cancel) as r, open(archive, "wb") as f:
+        while True:
+            if cancel is not None:
+                cancel()
+            now = time.monotonic()
+            if now - started > DENO_TIMEOUT_SEC:
+                raise TimeoutError(f"took longer than {DENO_TIMEOUT_SEC} s")
+            if now - said >= DENO_PROGRESS_EVERY_SEC:
+                said = now
+                try:
+                    os.utime(lock)  # still at it: another import doesn't take the lock for a dead one's
+                except OSError:
+                    pass
+                if progress is not None:
+                    progress(None, _text("deno", version=DENO_VERSION, done=got // 1_000_000))
+            chunk = r.read1(1 << 16)  # what has arrived, so that a slow line still answers a cancel
+            if not chunk:
+                break
+            got += len(chunk)
+            if got > DENO_MAX_BYTES:
+                raise ValueError(f"{url}: larger than {DENO_MAX_BYTES} bytes")
+            digest.update(chunk)
+            f.write(chunk)
+    if digest.hexdigest() != sha256:
+        raise ValueError(f"{url}: SHA-256 {digest.hexdigest()} is not the pinned {sha256}")
+    exe = os.path.join(tmp, DENO_EXE)
+    with zipfile.ZipFile(archive) as z, z.open(DENO_EXE) as src, open(exe, "wb") as dst:
+        shutil.copyfileobj(src, dst)
+    os.remove(archive)
+    if sys.platform == "darwin":
+        os.chmod(exe, 0o755)
+        _no_quarantine(tmp)
+    for wait in (0.5, 2, 0):  # a virus scanner may hold a program just written
+        if _exe_version(exe) >= JS_MIN_VERSIONS["deno"]:
+            return exe
+        _exe_versions.clear()
+        _wait(wait, cancel)
+    raise RuntimeError("the downloaded deno doesn't run")
 
 
 # ---------------------------------------------------------------------------
@@ -738,6 +786,15 @@ MESSAGES: Dict[str, Dict[str, Tuple[str, str]]] = {
         "ko": ("YouTube가 다운로드를 거부했습니다(HTTP 403)",
                "동영상은 찾았지만 YouTube가 파일을 보내지 않았습니다. 나중에 또는 다른 네트워크에서 다시 시도하세요."),
     },
+    "no-runtime-here": {  # a computer there is no deno download for
+        "en": ("A part YouTube downloads need is missing",
+               "Install Node.js 22 or later and restart KAREOKIE, then import again."),
+        "zh-TW": ("缺少 YouTube 下載需要的元件", "請安裝 Node.js 22 以上的版本，重新啟動 KAREOKIE 後再匯入一次。"),
+        "ja": ("YouTube のダウンロードに必要な部品がありません",
+               "Node.js 22 以降をインストールして KAREOKIE を再起動し、もう一度取り込んでください。"),
+        "ko": ("YouTube 다운로드에 필요한 구성 요소가 없습니다",
+               "Node.js 22 이상을 설치하고 KAREOKIE를 다시 시작한 뒤 다시 가져오세요."),
+    },
     "no-runtime": {
         "en": ("A part YouTube downloads need is missing",
                "The JavaScript runtime (deno) couldn’t be downloaded or started. Check your connection and that your "
@@ -839,8 +896,14 @@ PROGRESS: Dict[str, Dict[str, str]] = {
         "ja": "yt-dlp を更新しています {current} → {latest}…",
         "ko": "yt-dlp 업데이트 중 {current} → {latest}…",
     },
+    "deno-wait": {
+        "en": "Waiting for another import to finish downloading the JavaScript runtime…",
+        "zh-TW": "等待另一個匯入下載完 JavaScript 執行環境…",
+        "ja": "別の取り込みが JavaScript ランタイムをダウンロードし終えるのを待っています…",
+        "ko": "다른 가져오기가 JavaScript 런타임 다운로드를 마치기를 기다리는 중…",
+    },
     "deno": {
-        "en": "Downloading the JavaScript runtime for YouTube (deno {version}, {done} of about 41 MB)…",
+        "en": "Downloading the JavaScript runtime for YouTube (deno {version}, {done} MB of about 41)…",
         "zh-TW": "正在下載 YouTube 需要的 JavaScript 執行環境（deno {version}，{done} / 約 41 MB）…",
         "ja": "YouTube 用の JavaScript ランタイムをダウンロードしています（deno {version}、{done} / 約 41 MB）…",
         "ko": "YouTube에 필요한 JavaScript 런타임을 다운로드하는 중(deno {version}, {done} / 약 41MB)…",
@@ -1031,7 +1094,7 @@ def readable_error(kind: str, exc: BaseException, again: bool = False, browser: 
     if code.startswith("changed.http403"):
         said = "refused"
     elif code.endswith(".nojs"):
-        said = "no-runtime"
+        said = "no-runtime" if _deno_download() else "no-runtime-here"
     title, body = MESSAGES[said][lang]
     if kind == "blocked":
         # Chinese and Japanese sentences follow each other without a space
@@ -1798,7 +1861,7 @@ def _ydl(opts: Dict[str, Any], account: bool = False, logger: Any = None) -> Any
         # YouTube's player challenges are solved with a JavaScript runtime when one is installed
         # (deno, Node.js or Bun) and the yt-dlp-ejs package; without one yt-dlp falls back to fewer formats
         # (a flat search never runs YouTube's player, so it doesn't look for one: searches stay fast)
-        "js_runtimes": {"deno": {}, "node": {}, "bun": {}} if opts.get("extract_flat") else _js_runtimes(),
+        "js_runtimes": {} if opts.get("extract_flat") else _js_runtimes(),
     }
     # (settings from 1.0.2-1.0.4, cookiesFromBrowser and cookiesFile, are ignored: the sign-in window replaced them)
     if account:
