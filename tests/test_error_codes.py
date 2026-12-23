@@ -5,6 +5,7 @@ import os
 import re
 import sys
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 import main  # noqa: E402
@@ -32,6 +33,10 @@ class ErrorCodes(unittest.TestCase):
     def setUp(self):
         main._context.clear()
         main._context.update({"locale": "en", "appVersion": "0.3.2"})
+        # whatever this computer has installed (tests/test_js_runtime.py covers a missing one)
+        runtime = patch.object(main, "_has_js_runtime", return_value=True)
+        runtime.start()
+        self.addCleanup(runtime.stop)
 
     def test_every_code_is_one_the_app_accepts(self):
         codes = [c for _, c in main._CHANGED_CODES] + [c for c, _ in main._CAUSE_CODES]
@@ -43,6 +48,7 @@ class ErrorCodes(unittest.TestCase):
     def test_a_change_says_which_sign(self):
         cases = {
             "ERROR: [youtube] abc: Requested format is not available. Use --list-formats": "changed.format",
+            "ERROR: [youtube] abc: No video formats found!; please report this issue": "changed.format",
             "ERROR: [youtube] abc: nsig extraction failed: You may experience throttling": "changed.nsig",
             "ERROR: unable to download video data: HTTP Error 403: Forbidden": "changed.http403",
             "ERROR: [youtube] abc: Only images are available for download": "changed.images",

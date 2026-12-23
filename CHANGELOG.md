@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.0.9 — unreleased
+
+- Windows: downloads with a YouTube sign-in work without anything to install. They need a JavaScript runtime, and only
+  the Mac version fetched one; on a PC without deno, Node.js or Bun every signed-in import ended with "Requested
+  format is not available". The first import now downloads deno 2.9.8 (about 41 MB, from its GitHub release, SHA-256
+  checked) into the extension's data folder. A runtime already on PATH that is new enough is used instead.
+- The deno download reports its progress every few seconds, so the app no longer takes a slow one for a stall.
+- "HTTP 403" and a missing runtime have messages of their own instead of "YouTube changed something". An error code
+  ends in `.nojs` when there was no runtime (`changed.format.nojs`).
+- Windows：登入 YouTube 後下載，不必再自己安裝任何東西。這種下載需要 JavaScript 執行環境，過去只有 Mac 版會自動取得；
+  電腦裡沒有 deno、Node.js 或 Bun 時，登入後每次匯入都會失敗。現在第一次匯入會下載 deno 2.9.8（約 41 MB，來自官方
+  GitHub，並核對 SHA-256）到擴充的資料夾；PATH 裡已有夠新的執行環境就直接使用。
+- 下載 deno 時每隔幾秒回報進度，網路慢也不會被當成卡住。
+- HTTP 403 和缺少執行環境各有自己的說明，不再一律顯示「YouTube 改了網站」。
+
 ## 1.0.8 — 2026-11-24
 
 - Fixed a hang during the pre-import yt-dlp update. pip runs without prompts, times out after 90 seconds,

@@ -27,9 +27,13 @@ retries the import once. A "confirm you're not a bot" check is often a passing f
 blocked import also waits and tries again (after 5, 15 and 30 s; searches once, after 3 s) before it reports
 the error. When Chrome or Edge is installed (or a sign-in is saved), a blocked import skips those waits and goes
 on to the sign-in instead (see "Sign-in window"). Some blocks don't pass, so a video blocked through every retry is
-remembered for 6 hours and importing it again reports at once instead of waiting (`<dataDir>/blocked.json`). With a
-JavaScript runtime installed (deno, Node.js or Bun), yt-dlp solves YouTube's player challenges with it and finds
-every format.
+remembered for 6 hours and importing it again reports at once instead of waiting (`<dataDir>/blocked.json`).
+
+**JavaScript runtime.** yt-dlp solves YouTube's player challenges with deno (2.3+), Node.js (22+) or Bun (1.2.11+).
+Without one, an import with the sign-in finds no format at all. On Windows the extension uses the first one on PATH
+that runs and is new enough. With none, the first import downloads deno (version and SHA-256 pinned in `main.py`,
+about 41 MB, from deno's GitHub releases) into `<dataDir>/deno/<version>/`. When that download fails it is tried again
+30 minutes later, and imports go on without it meanwhile.
 
 ### macOS (Apple Silicon)
 
@@ -38,7 +42,7 @@ The extension runs in KAREOKIE's own Python on the Mac too; nothing is Windows-o
 - **JavaScript runtime.** An app started from the Finder doesn't see your shell's PATH, so the extension looks for
   deno, Node.js (22+) and Bun in Homebrew (`/opt/homebrew/bin`, `/usr/local/bin`), MacPorts, `~/.deno/bin`,
   `~/.bun/bin`, Volta, `~/.local/bin` and nvm, and uses the first one that runs and is new enough. With none, the
-  first import downloads deno (version and SHA-256 pinned in `main.py`, about 40 MB) into
+  first import downloads deno the same way (about 40 MB) into
   `<dataDir>/deno/<version>/`, executable and without `com.apple.quarantine`. When that download fails it is
   tried again 30 minutes later; yt-dlp works without a runtime meanwhile, with fewer formats.
 - **ffmpeg** isn't needed: audio and video are downloaded as-is.

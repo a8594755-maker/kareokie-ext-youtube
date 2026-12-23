@@ -100,13 +100,14 @@ def _read_state() -> Dict[str, Any]:
         return {}
 
 
-def _replace_update_file(source: str, dest: str) -> None:
-    try:
-        os.replace(source, dest)
-    except PermissionError:
-        # A reader may still have state.json open on Windows.
-        time.sleep(0.05)
-        os.replace(source, dest)
+def _replace_update_file(source: str, dest: str, waits: Tuple[float, ...] = (0.05,)) -> None:
+    for wait in waits:
+        try:
+            return os.replace(source, dest)
+        except PermissionError:
+            # A reader may still have state.json open on Windows, or a virus scanner a program just written.
+            time.sleep(wait)
+    os.replace(source, dest)
 
 
 def _write_state(state: Dict[str, Any]) -> None:
@@ -383,11 +384,13 @@ def update_yt_dlp(progress: Optional[Callable[..., None]] = None, after_error: b
 # ---------------------------------------------------------------------------
 # JavaScript runtime
 #
-# yt-dlp solves YouTube's player challenges with deno, Node.js or Bun (and yt-dlp-ejs); without one it gets fewer
-# formats. On Windows yt-dlp finds them on PATH. An app started from the Finder on macOS has only
-# /usr/bin:/bin:/usr/sbin:/sbin on its PATH, so a runtime from Homebrew, the deno / Bun installers or nvm isn't found
-# there: the extension looks in those places itself and gives yt-dlp the paths. When none of them is new enough,
-# imports download the extension's own deno, pinned with its SHA-256, into <dataDir>/deno/<version>/.
+# yt-dlp solves YouTube's player challenges with deno, Node.js or Bun (and yt-dlp-ejs). Without one it has a single way
+# left for a download without a sign-in, and none with the sign-in (its clients for an account all need the player's
+# JavaScript), so a signed-in import ends with "Requested format is not available". On Windows a runtime the user
+# installed is on PATH. An app started from the Finder on macOS has only /usr/bin:/bin:/usr/sbin:/sbin there, so a
+# runtime from Homebrew, the deno / Bun installers or nvm isn't found: the extension looks in those places itself.
+# When there is none that is new enough, on either system, imports download the extension's own deno, pinned with its
+# SHA-256, into <dataDir>/deno/<version>/, and yt-dlp gets its path.
 # ---------------------------------------------------------------------------
 
 DENO_VERSION = "2.9.8"
@@ -396,7 +399,17 @@ DENO_DOWNLOADS = {  # (sys.platform, platform.machine()) -> (url, sha256 of the 
         f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-aarch64-apple-darwin.zip",
         "9f0bf660393da2eaff044cdc7444cb08c73f235849b61d224d825a194ce7c98e",
     ),
+    ("win32", "AMD64"): (
+        f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-x86_64-pc-windows-msvc.zip",
+        "cba84b26e0df5ae7f74fc66b86a95b866872a86292ebd84fa1e959927edd93bf",
+    ),
+    ("win32", "ARM64"): (
+        f"https://github.com/denoland/deno/releases/download/v{DENO_VERSION}/deno-aarch64-pc-windows-msvc.zip",
+        "b413b92b735b50c198e8fe3b85af1aa50e29d5f72e229aab701d132286e14cef",
+    ),
 }
+DENO_EXE = "deno.exe" if sys.platform == "win32" else "deno"
+DENO_PROGRESS_EVERY_SEC = 5  # the app stops an import that says nothing for 6 minutes
 DENO_TIMEOUT_SEC = 900
 # the oldest versions yt-dlp accepts (yt_dlp/utils/_jsruntime.py)
 JS_MIN_VERSIONS = {"deno": (2, 3, 0), "node": (22, 0, 0), "bun": (1, 2, 11)}
@@ -406,7 +419,7 @@ MAC_BIN_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "~/.den
 
 def _own_deno() -> Optional[str]:
     data = _context.get("dataDir")
-    exe = os.path.join(data, "deno", DENO_VERSION, "deno") if data else ""
+    exe = os.path.join(data, "deno", DENO_VERSION, DENO_EXE) if data else ""
     return exe if exe and os.path.isfile(exe) and os.access(exe, os.X_OK) else None
 
 
@@ -414,7 +427,8 @@ def _exe_version(path: str) -> Tuple[int, ...]:
     """`<runtime> --version` as a tuple: deno 2.9.8 …, v24.11.1, 1.2.11 (() when it doesn't run)."""
     try:
         out = subprocess.run([path, "--version"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT, text=True, errors="replace", timeout=15).stdout
+                             stderr=subprocess.STDOUT, text=True, errors="replace", timeout=15,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
     except (OSError, subprocess.SubprocessError):
         return ()
     m = re.search(r"\d+(?:\.\d+)+", out or "")
@@ -438,15 +452,41 @@ def _mac_runtimes() -> Dict[str, str]:
     return found
 
 
+_path_found: Dict[str, Dict[str, str]] = {}  # PATH -> what _path_runtimes() found (each check starts a program)
+
+
+def _path_runtimes() -> Dict[str, str]:
+    """deno / node / bun on PATH that run and are new enough for yt-dlp: name -> path."""
+    path = os.environ.get("PATH", "")
+    if path not in _path_found:
+        found: Dict[str, str] = {}
+        suffix = ".exe" if sys.platform == "win32" else ""
+        for name in JS_MIN_VERSIONS:
+            for d in path.split(os.pathsep):
+                exe = os.path.join(d.strip('"'), name + suffix)
+                if os.path.isabs(exe) and os.path.isfile(exe) and _exe_version(exe) >= JS_MIN_VERSIONS[name]:
+                    found[name] = exe
+                    break
+        _path_found[path] = found
+    return dict(_path_found[path])
+
+
+def _found_runtimes() -> Dict[str, str]:
+    """The runtimes the user installed: name -> path."""
+    return _mac_runtimes() if sys.platform == "darwin" else _path_runtimes()
+
+
+def _has_js_runtime() -> bool:
+    return bool(_own_deno() or _found_runtimes())
+
+
 def _js_runtimes() -> Dict[str, Dict[str, str]]:
-    """yt-dlp's `js_runtimes`: on macOS with the paths found, elsewhere looked up on PATH by yt-dlp."""
-    if sys.platform != "darwin":
-        return {"deno": {}, "node": {}, "bun": {}}
+    """yt-dlp's `js_runtimes`, with the paths found (none: yt-dlp looks once more itself)."""
     own = _own_deno()
-    found = _mac_runtimes()
+    found = _found_runtimes()
     if own:
         found["deno"] = own
-    return {name: {"path": path} for name, path in found.items()} or {"deno": {}}
+    return {name: {"path": path} for name, path in found.items()} or {"deno": {}, "node": {}, "bun": {}}
 
 
 def _no_quarantine(path: str) -> None:
@@ -457,13 +497,13 @@ def _no_quarantine(path: str) -> None:
 
 def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
                       cancel: Optional[Callable[[], None]] = None) -> Optional[str]:
-    """macOS: the path of a JavaScript runtime yt-dlp accepts, downloading the pinned deno when there's none.
-    Never fails an import (None: yt-dlp goes on without one). Elsewhere: nothing to do."""
+    """The path of a JavaScript runtime yt-dlp accepts, downloading the pinned deno when there's none.
+    Never fails an import (None: yt-dlp goes on without one)."""
     spec = DENO_DOWNLOADS.get((sys.platform, platform.machine()))
     data = _context.get("dataDir")
-    if sys.platform != "darwin" or not _bundled_version():
-        return None  # Windows finds runtimes on PATH; a development / test setup (no yt-dlp of our own) is left alone
-    own = _own_deno() or next(iter(_mac_runtimes().values()), None)
+    if not _bundled_version():
+        return None  # a development / test setup (no yt-dlp of our own) is left alone
+    own = _own_deno() or next(iter(_found_runtimes().values()), None)
     if own:
         return own
     if not spec or not data:
@@ -483,12 +523,13 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
     tmp = os.path.join(root, DENO_VERSION + ".tmp")
     try:
         if progress is not None:
-            progress(None, _text("deno", version=DENO_VERSION))
+            progress(None, _text("deno", version=DENO_VERSION, done=0))
         shutil.rmtree(tmp, ignore_errors=True)
         os.makedirs(tmp)
         archive = os.path.join(tmp, "deno.zip")
         digest = hashlib.sha256()
-        started = time.time()
+        started = said = time.time()
+        got = 0
         req = urllib.request.Request(url, headers={"User-Agent": "kareokie-ext-youtube"})
         with urllib.request.urlopen(req, timeout=30) as r, open(archive, "wb") as f:
             while True:
@@ -496,24 +537,29 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
                     cancel()
                 if time.time() - started > DENO_TIMEOUT_SEC:
                     raise TimeoutError(f"took longer than {DENO_TIMEOUT_SEC} s")
-                chunk = r.read(1 << 20)
+                chunk = r.read(1 << 18)
                 if not chunk:
                     break
                 digest.update(chunk)
                 f.write(chunk)
+                got += len(chunk)
+                if progress is not None and time.time() - said >= DENO_PROGRESS_EVERY_SEC:
+                    said = time.time()
+                    progress(None, _text("deno", version=DENO_VERSION, done=got // 1_000_000))
         if digest.hexdigest() != sha256:
             raise ValueError(f"{url}: SHA-256 {digest.hexdigest()} is not the pinned {sha256}")
-        exe = os.path.join(tmp, "deno")
-        with zipfile.ZipFile(archive) as z, z.open("deno") as src, open(exe, "wb") as dst:
+        exe = os.path.join(tmp, DENO_EXE)
+        with zipfile.ZipFile(archive) as z, z.open(DENO_EXE) as src, open(exe, "wb") as dst:
             shutil.copyfileobj(src, dst)
         os.remove(archive)
-        os.chmod(exe, 0o755)
-        _no_quarantine(tmp)
+        if sys.platform == "darwin":
+            os.chmod(exe, 0o755)
+            _no_quarantine(tmp)
         if _exe_version(exe) < JS_MIN_VERSIONS["deno"]:
             raise RuntimeError("the downloaded deno doesn't run")
         target = os.path.join(root, DENO_VERSION)
         shutil.rmtree(target, ignore_errors=True)
-        os.replace(tmp, target)
+        _replace_update_file(tmp, target, (0.2, 0.5, 1, 2))
         for name in os.listdir(root):  # older pinned versions
             path = os.path.join(root, name)
             if os.path.isdir(path) and name != DENO_VERSION:
@@ -523,7 +569,7 @@ def ensure_js_runtime(progress: Optional[Callable[..., None]] = None,
         except OSError:
             pass
         print(f"[deno] installed {DENO_VERSION}")
-        return os.path.join(target, "deno")
+        return os.path.join(target, DENO_EXE)
     except Exception as exc:  # noqa: BLE001 - offline, GitHub down…: yt-dlp goes on without a runtime
         if "cancel" in type(exc).__name__.lower():
             raise  # the user cancelled the import (the app's cancel())
@@ -681,6 +727,33 @@ MESSAGES: Dict[str, Dict[str, Tuple[str, str]]] = {
                "현재 yt-dlp {version} 버전으로는 이 동영상을 다운로드할 수 없습니다. 수정 버전이 나오면 확장 프로그램이 "
                "yt-dlp를 자동으로 업데이트합니다. 잠시 후 다시 시도하세요."),
     },
+    # "changed" errors with a better explanation (readable_error): the kind and the error code stay "changed..."
+    "refused": {
+        "en": ("YouTube refused the download (HTTP 403)",
+               "YouTube found this video but wouldn’t send its file. Try again later, or try another network."),
+        "zh-TW": ("YouTube 拒絕傳送檔案（HTTP 403）",
+                  "找得到這支影片，但 YouTube 不肯傳送檔案。請晚一點再試，或換個網路。"),
+        "ja": ("YouTube がダウンロードを拒否しました（HTTP 403）",
+               "動画は見つかりましたが、YouTube がファイルを送信しませんでした。時間をおくか、別のネットワークで試してください。"),
+        "ko": ("YouTube가 다운로드를 거부했습니다(HTTP 403)",
+               "동영상은 찾았지만 YouTube가 파일을 보내지 않았습니다. 나중에 또는 다른 네트워크에서 다시 시도하세요."),
+    },
+    "no-runtime": {
+        "en": ("A part YouTube downloads need is missing",
+               "The JavaScript runtime (deno) couldn’t be downloaded or started. Check your connection and that your "
+               "antivirus doesn’t block it, then import again in half an hour, or install Node.js 22 or later and "
+               "restart KAREOKIE."),
+        "zh-TW": ("缺少 YouTube 下載需要的元件",
+                  "無法下載或啟動 JavaScript 執行環境（deno）。請檢查網路，並確認防毒軟體沒有封鎖它，半小時後再匯入一次；"
+                  "或安裝 Node.js 22 以上的版本，再重新啟動 KAREOKIE。"),
+        "ja": ("YouTube のダウンロードに必要な部品がありません",
+               "JavaScript ランタイム（deno）をダウンロードまたは起動できませんでした。接続と、ウイルス対策ソフトにブロック"
+               "されていないかを確認し、30 分後にもう一度取り込んでください。または Node.js 22 以降をインストールして "
+               "KAREOKIE を再起動してください。"),
+        "ko": ("YouTube 다운로드에 필요한 구성 요소가 없습니다",
+               "JavaScript 런타임(deno)을 다운로드하거나 실행하지 못했습니다. 연결 상태와 백신 프로그램의 차단 여부를 확인한 뒤 "
+               "30분 후에 다시 가져오세요. 또는 Node.js 22 이상을 설치하고 KAREOKIE를 다시 시작하세요."),
+    },
 }
 
 # What else works against a bot check that doesn't pass (the sign-in is offered as the error's action)
@@ -767,10 +840,10 @@ PROGRESS: Dict[str, Dict[str, str]] = {
         "ko": "yt-dlp 업데이트 중 {current} → {latest}…",
     },
     "deno": {
-        "en": "Downloading the JavaScript runtime for YouTube (deno {version}, about 40 MB)…",
-        "zh-TW": "正在下載 YouTube 需要的 JavaScript 執行環境（deno {version}，約 40 MB）…",
-        "ja": "YouTube 用の JavaScript ランタイムをダウンロードしています（deno {version}、約 40 MB）…",
-        "ko": "YouTube에 필요한 JavaScript 런타임을 다운로드하는 중(deno {version}, 약 40MB)…",
+        "en": "Downloading the JavaScript runtime for YouTube (deno {version}, {done} of about 41 MB)…",
+        "zh-TW": "正在下載 YouTube 需要的 JavaScript 執行環境（deno {version}，{done} / 約 41 MB）…",
+        "ja": "YouTube 用の JavaScript ランタイムをダウンロードしています（deno {version}、{done} / 約 41 MB）…",
+        "ko": "YouTube에 필요한 JavaScript 런타임을 다운로드하는 중(deno {version}, {done} / 약 41MB)…",
     },
 }
 
@@ -779,7 +852,7 @@ _KINDS: List[Tuple[str, Tuple[str, ...]]] = [
     ("cookies", ("cookieloaderror", "cookies database", "cookie database", "failed to load cookies",
                  "netscape format cookies file")),
     ("blocked", ("not a bot",)),
-    ("changed", ("requested format is not available", "signature extraction failed", "nsig extraction failed",
+    ("changed", ("requested format is not available", "no video formats found", "signature extraction failed", "nsig extraction failed",
                  "only images are available", "http error 403")),
 ]
 
@@ -799,6 +872,7 @@ class YouTubeError(Exception):
 # which of the "changed" signs yt-dlp gave (the most common failure; this tells them apart)
 _CHANGED_CODES: Tuple[Tuple[str, str], ...] = (
     ("requested format is not available", "changed.format"),
+    ("no video formats found", "changed.format"),
     ("signature extraction failed", "changed.signature"),
     ("nsig extraction failed", "changed.nsig"),
     ("only images are available", "changed.images"),
@@ -851,10 +925,12 @@ def tagged(exc: BaseException) -> BaseException:
 
 
 def readable_code(kind: str, exc: BaseException, again: bool = False) -> str:
-    """The error code of a readable_error(): its kind, with which sign of a change, or a repeated bot check."""
+    """The error code of a readable_error(): its kind, with which sign of a change (and ".nojs" when yt-dlp had no
+    JavaScript runtime for it), or a repeated bot check."""
     if kind == "changed":
         low = f"{type(exc).__name__}: {exc}".lower()
-        return next((code for key, code in _CHANGED_CODES if key in low), "changed")
+        code = next((code for key, code in _CHANGED_CODES if key in low), "changed")
+        return code if _has_js_runtime() else code + ".nojs"
     if kind == "blocked" and again:
         return "blocked.again"
     return kind
@@ -950,7 +1026,13 @@ def readable_error(kind: str, exc: BaseException, again: bool = False, browser: 
                    extra: Optional[Dict[str, Any]] = None, action: Optional[str] = None) -> YouTubeError:
     """`action`: the error's action for the import panel (see "Actions")."""
     lang = _lang()
-    title, body = MESSAGES["blocked-again" if kind == "blocked" and again else kind][lang]
+    code = readable_code(kind, exc, again)
+    said = "blocked-again" if kind == "blocked" and again else kind
+    if code.startswith("changed.http403"):
+        said = "refused"
+    elif code.endswith(".nojs"):
+        said = "no-runtime"
+    title, body = MESSAGES[said][lang]
     if kind == "blocked":
         # Chinese and Japanese sentences follow each other without a space
         body = ("" if lang in ("zh-TW", "ja") else " ").join([body, BLOCKED_HINTS["network"][lang]])
@@ -963,7 +1045,7 @@ def readable_error(kind: str, exc: BaseException, again: bool = False, browser: 
     else:
         err = YouTubeError(sentence)
     err.kind = kind  # type: ignore[attr-defined]
-    err.error_code = readable_code(kind, exc, again)  # type: ignore[attr-defined]
+    err.error_code = code  # type: ignore[attr-defined]
     err.sentence = sentence  # type: ignore[attr-defined]  # the whole message, for action() results
     if action == "signin":
         label, hint = ACTION_SIGNIN[lang]
