@@ -25,9 +25,19 @@ yt-dlp into the extension's data folder (`<dataDir>/yt-dlp/<version>/`); the new
 An error a newer yt-dlp may fix ("confirm you're not a bot", missing formats, HTTP 403) checks again sooner and
 retries the import once. A "confirm you're not a bot" check is often a passing flag on one request, so a
 blocked import also waits and tries again (after 5, 15 and 30 s; searches once, after 3 s) before it reports
-the error. When Chrome or Edge is installed (or a sign-in is saved), a blocked import skips those waits and goes
-on to the sign-in instead (see "Sign-in window"). Some blocks don't pass, so a video blocked through every retry is
-remembered for 6 hours and importing it again reports at once instead of waiting (`<dataDir>/blocked.json`).
+the error. When Chrome or Edge is installed, a blocked import has one second try instead (below) and then offers the
+sign-in; with a saved sign-in that works it goes on to that at once (see "Sign-in window"). Some blocks don't pass, so
+a video blocked through every retry is remembered for 6 hours and importing it again reports at once instead of
+waiting (`<dataDir>/blocked.json`).
+
+**The second try.** When YouTube refuses the file (HTTP 403), or asks for the bot check as above, the import waits 10 to
+20 seconds, looks the video up again (a new file address) and tries once more, one time only. Then the message is the
+same as before. Cancelling ends the wait at once. Private, removed or age-restricted videos and every other error are
+reported without a wait. Nobody knows yet how often a second try gets past a 403, so the error code says what happened:
+`changed.http403.t403.v1.0.10.ok2` is a 403 that stayed after a second try (`.t403`; `.tbot` after a bot check), with
+extension 1.0.10, on a computer where 2 earlier second tries for that reason worked since the last such code (9 means 9
+or more). The app sends the code with its report of a failed import. `<dataDir>/second-try/` holds an empty file
+for each second try that worked; nothing about a video is kept or sent.
 
 **JavaScript runtime.** yt-dlp solves YouTube's player challenges with deno (2.3+), Node.js (22+) or Bun (1.2.11+).
 Without one, an import with the sign-in finds no format at all. On Windows the extension uses the first one on PATH
@@ -87,8 +97,8 @@ These limits keep account use to a minimum. They are responsible-use limits, not
 and they can't guarantee the account won't be restricted.
 
 - **Anonymous first.** Searches, metadata, music videos and imports go without the account. Only an import that
-  YouTube's bot check blocked without it is tried with it. The anonymous 5 / 15 / 30 s waits are skipped then.
-- **Gently.** With the account: at most one retry (after 10 s), 1.5 s between requests (yt-dlp's
+  YouTube's bot check blocked without it is tried with it, at once when a saved sign-in works.
+- **Gently.** With the account: at most one retry (after 10 s; 10 to 20 s after a 403), 1.5 s between requests (yt-dlp's
   `sleep_interval_requests`), and one call at a time (a lock in `<dataDir>/account/`).
 - **A daily cap that asks.** After 30 imports a day with the account (`ACCOUNT_DAILY_CAP`), the next one opens the
   sign-in window on a local page: "Stop for today (recommended)" or "I understand the risk, continue anyway".

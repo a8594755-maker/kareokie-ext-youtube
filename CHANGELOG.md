@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.0.10 — not released
+
+- An import YouTube refuses (HTTP 403) waits 10 to 20 seconds, looks the video up again for a new file address and
+  tries once more. The same after a "confirm you're not a bot" check, before the sign-in is offered. One second try per
+  import; cancelling ends the wait at once. Private, removed and other errors are reported without a wait. A saved
+  sign-in that works is still used at once, and a computer without Chrome or Edge keeps its 5 / 15 / 30 s waits.
+- After a second try the error code says so: the reason of the first failure, this version, and how many second tries
+  worked on this computer since the last such code (`changed.http403.t403.v1.0.10.ok2`). Only for the app's error
+  reports; nothing about the video.
+- The second try starts with an empty download, so parts of two different files can't end up in one.
+- A video the bot check blocked is remembered only when it was really tried again; asking for it once more no longer
+  makes those 6 hours longer.
+- Cancelling an import that uses the sign-in no longer counts as a warning sign for the account.
+- Subtitles are found in song folders whose path has square brackets.
+- YouTube 拒絕傳送檔案（HTTP 403）或要求確認不是機器人時，會等 10 到 20 秒、重新查一次影片，再試一次，只試一次。
+  按取消會立刻停止。私人影片、已移除的影片和其他錯誤不會多等。
+- 再試一次之後仍失敗時，錯誤代碼會記下第一次失敗的原因、擴充版本，以及這台電腦先前有幾次再試成功，不含影片資料。
+
 ## 1.0.9 — 2026-12-23
 
 - Windows: downloads with a YouTube sign-in work without anything to install. They need a JavaScript runtime, and only

@@ -26,6 +26,7 @@ import json
 import hashlib
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -918,6 +919,12 @@ PROGRESS: Dict[str, Dict[str, str]] = {
         "ja": "YouTube がボットではないことの確認を求めています。{delay} 秒後に再試行します（{attempt}/{total}）…",
         "ko": "YouTube에서 로봇이 아닌지 확인을 요청했습니다. {delay}초 후 다시 시도합니다({attempt}/{total})…",
     },
+    "second-403": {
+        "en": "YouTube refused to send the file; trying once more in {delay} s…",
+        "zh-TW": "YouTube 拒絕傳送檔案，{delay} 秒後再試一次…",
+        "ja": "YouTube がファイルの送信を拒否しました。{delay} 秒後にもう一度だけ試します…",
+        "ko": "YouTube가 파일 전송을 거부했습니다. {delay}초 후 한 번 더 시도합니다…",
+    },
     "updating": {
         "en": "Updating yt-dlp {current} → {latest}…",
         "zh-TW": "正在更新 yt-dlp {current} → {latest}…",
@@ -1015,12 +1022,16 @@ def tagged(exc: BaseException) -> BaseException:
     return exc
 
 
+def _changed_code(exc: BaseException) -> str:
+    low = f"{type(exc).__name__}: {exc}".lower()
+    return next((code for key, code in _CHANGED_CODES if key in low), "changed")
+
+
 def readable_code(kind: str, exc: BaseException, again: bool = False) -> str:
     """The error code of a readable_error(): its kind, with which sign of a change (and ".nojs" when yt-dlp had no
     JavaScript runtime for it), or a repeated bot check."""
     if kind == "changed":
-        low = f"{type(exc).__name__}: {exc}".lower()
-        code = next((code for key, code in _CHANGED_CODES if key in low), "changed")
+        code = _changed_code(exc)
         return code if _has_js_runtime() else code + ".nojs"
     if kind == "blocked" and again:
         return "blocked.again"
@@ -1988,12 +1999,99 @@ def _remember_blocked(key: str, blocked: bool) -> None:
         print(f"[bot check] couldn't save {path}: {exc}")
 
 
+# The second try of an import (1.0.10): YouTube refused the file (HTTP 403), or asked "not a bot" where only the sign-in
+# window or an error message would come next. It waits SECOND_TRY_WAIT_SEC, looks the video up again (a new file
+# address: the old one stays refused) and tries once more, one time per import. Where an import blocked by the bot check
+# already had something to go on with, that stays: a saved sign-in that works is used at once, and a computer without
+# Chrome or Edge waits BLOCKED_RETRY_DELAYS_SEC.
+# Whether it helps is told by the error codes, the only thing an app reports about an extension: a failure after a second
+# try ends in ".t403" or ".tbot" (what the first try met), ".v<this version>" and ".ok<n>": how many second tries for
+# that reason worked on this computer since the last such code (9: or more). <dataDir>/second-try/ holds an empty
+# file for each of those, nothing about a video.
+SECOND_TRY_WAIT_SEC = (10, 20)
+ERROR_CODE_MAX = 40  # the app drops a longer one
+
+
+def _is_cancel(exc: BaseException) -> bool:
+    return "cancel" in type(exc).__name__.lower()  # the app's cancel(), not a failed download
+
+
+def _second_reason(exc: BaseException) -> Optional[str]:
+    """Why an import gets a second try: "403", "bot", or None (every other error is reported at once)."""
+    kind = error_kind(exc)
+    if kind == "changed" and _changed_code(exc) == "changed.http403":
+        return "403"
+    return "bot" if kind == "blocked" else None
+
+
+class _SecondTry:
+    """The one second try of an import, and how it ended."""
+
+    def __init__(self) -> None:
+        self.first: Optional[str] = None  # the reason, once the second try is under way
+
+    def wait(self, reason: str, progress: Optional[Callable[..., None]], cancel: Optional[Callable[[], None]]) -> None:
+        delay = random.randint(*SECOND_TRY_WAIT_SEC)
+        print(f"[second try] {reason}: trying once more in {delay} s")
+        if progress is not None:
+            progress(None, _text("second-403", delay=delay) if reason == "403"
+                     else _text("retry", delay=delay, attempt=1, total=1))
+        _wait(delay, cancel)
+        self.first = reason
+
+    def worked(self) -> None:
+        if not self.first:
+            return
+        print(f"[second try] {self.first}: it worked")
+        folder = self._folder()
+        try:
+            if folder and len(self._worked_files()) < 9:
+                os.makedirs(folder, exist_ok=True)
+                # a file for each: imports at the same time can't undo each other's count
+                os.close(tempfile.mkstemp(prefix=f"{self.first}-", dir=folder)[0])
+        except OSError as exc:  # never fails an import
+            print(f"[second try] couldn't save it: {exc}")
+
+    def mark(self, exc: BaseException) -> None:
+        """Add the second try to the error's code. A cancelled import isn't a failed one."""
+        if not self.first or _is_cancel(exc):
+            return
+        version = re.sub(r"[^0-9.]", "", str(_context.get("version") or "")) or "0"
+        code = f"{getattr(exc, 'error_code', None) or 'other'}.t{self.first}.v{version}.ok"
+        if len(code) >= ERROR_CODE_MAX:
+            return
+        try:
+            exc.error_code = code + str(self._take())  # type: ignore[attr-defined]
+        except (AttributeError, TypeError):
+            pass
+
+    def _folder(self) -> Optional[str]:
+        data = _context.get("dataDir")
+        return os.path.join(data, "second-try") if data else None
+
+    def _worked_files(self) -> List[str]:
+        folder = self._folder()
+        return glob.glob(os.path.join(glob.escape(folder), f"{self.first}-*")) if folder else []
+
+    def _take(self) -> int:
+        """How many worked since the last report, and start over. Only one import can remove, and so count, a file."""
+        taken = 0
+        for path in self._worked_files():
+            try:
+                os.remove(path)
+                taken += 1
+            except OSError:  # another import had it, or it is in use and waits for the next report
+                pass
+        return min(9, taken)
+
+
 def _run(call: Callable[[], Any], progress: Optional[Callable[..., None]] = None, update: bool = False,
-         cancel: Optional[Callable[[], None]] = None, key: Optional[str] = None, wait_blocked: bool = True) -> Any:
+         cancel: Optional[Callable[[], None]] = None, key: Optional[str] = None, wait_blocked: bool = True,
+         second: Optional[_SecondTry] = None) -> Any:
     """Run a yt-dlp call with readable errors. With `update` (imports, which have time for pip): after an
     error a newer yt-dlp may fix, update yt-dlp and try once more. A call YouTube's bot check blocked is
     tried again after a pause (see BLOCKED_RETRY_DELAYS_SEC), unless the video `key` was blocked through every
-    retry a short while ago, or `wait_blocked` is off (the sign-in is tried next)."""
+    retry a short while ago, or `wait_blocked` is off (the sign-in is next). `second`: an import's second try."""
 
     def attempt() -> Any:
         result = call()
@@ -2007,7 +2105,24 @@ def _run(call: Callable[[], Any], progress: Optional[Callable[..., None]] = None
         raise
     except Exception as exc:  # noqa: BLE001
         kind = error_kind(exc)
-        if update and kind in ("blocked", "changed") and update_yt_dlp(progress, after_error=True, cancel=cancel):
+        reason = _second_reason(exc) if second is not None else None
+        if reason == "bot" and (wait_blocked or _account_ready() or (key and _blocked_before(key))):
+            reason = None  # it has another way to go on, or was blocked through a second try a short while ago
+        updated = update and kind in ("blocked", "changed") and update_yt_dlp(progress, after_error=True, cancel=cancel)
+        if reason:  # with the newer yt-dlp when there was one: still one more try, not two
+            second.wait(reason, progress, cancel)
+            try:
+                result = attempt()
+                second.worked()
+                return result
+            except Exception as exc2:  # noqa: BLE001
+                exc, kind = exc2, error_kind(exc2)
+            if kind == "blocked" and reason == "bot" and key:
+                _remember_blocked(key, True)
+            if kind is None:
+                raise tagged(exc)
+            raise readable_error(kind, exc) from exc
+        if updated:
             try:
                 return attempt()
             except Exception as exc2:  # noqa: BLE001
@@ -2023,13 +2138,18 @@ def _run(call: Callable[[], Any], progress: Optional[Callable[..., None]] = None
             if progress is not None:
                 progress(None, _text("retry", delay=delay, attempt=n, total=len(delays)))
             _wait(delay, cancel)
+            if second is not None:
+                second.first = "bot"  # counted like the others
             try:
-                return attempt()
+                result = attempt()
+                if second is not None:
+                    second.worked()
+                return result
             except Exception as exc2:  # noqa: BLE001
                 exc, kind = exc2, error_kind(exc2)
         if kind is None:
             raise tagged(exc)
-        if kind == "blocked" and key:
+        if kind == "blocked" and key and delays:  # not one that was never tried again
             _remember_blocked(key, True)
         raise readable_error(kind, exc, again=again) from exc
 
@@ -2046,8 +2166,9 @@ def _video_key(url: str) -> str:
 # The sign-in window's account is used as little and as gently as possible (limits for responsible use; nothing here
 # hides anything from YouTube, and no limit can promise the account won't be restricted):
 # - Anonymous first: searches, metadata, music videos and imports go without it. Only an import YouTube's bot check
-#   blocked without it is tried with it, right away instead of the anonymous 5 / 15 / 30 s waits.
-# - With the account: at most one retry, a pause between requests, one call at a time (a lock across processes).
+#   blocked without it is tried with it: right away when a sign-in is saved and works, else after the second try.
+# - With the account: at most one retry (after a bot check; after a 403 when the import had no second try yet), a
+#   pause between requests, one call at a time (a lock across processes).
 # - ACCOUNT_DAILY_CAP imports a day with it. Past that, the sign-in window asks: stop for today (recommended) or go
 #   on; going on holds until local midnight. Closing the window means stop.
 # - Warning signs stop it for ACCOUNT_PAUSE_SEC: still blocked while signed in, or account trouble (unusual traffic,
@@ -2145,8 +2266,14 @@ def _account_on() -> bool:
     return bool(_context.get("dataDir")) and (_signin_cookies() is not None or _chromium() is not None)
 
 
+def _account_ready() -> bool:
+    """The account can be used right now, without a window or a question to the user."""
+    return (bool(_context.get("dataDir")) and _signed_in_now() and not _account_paused_until()
+            and (_account_uses_today() < ACCOUNT_DAILY_CAP or _account_state().get("overCap") == _today()))
+
+
 def _with_account(call_with: Callable[[bool, Any], Any], progress: Optional[Callable[..., None]],
-                  cancel: Optional[Callable[[], None]], blocked: YouTubeError) -> Any:
+                  cancel: Optional[Callable[[], None]], blocked: YouTubeError, second: _SecondTry) -> Any:
     """An import the bot check blocked without the sign-in, tried with it within the limits above."""
     cause = blocked.__cause__ or blocked
     paused = _account_paused_until()
@@ -2182,16 +2309,24 @@ def _with_account(call_with: Callable[[bool, Any], Any], progress: Optional[Call
         delays = (0,) + tuple(ACCOUNT_RETRY_DELAYS_SEC)
         exc: BaseException = cause
         for n, delay in enumerate(delays):
-            if n:
+            retry_403 = n > 0 and _second_reason(exc) == "403"
+            if retry_403:
+                second.wait("403", progress, cancel)
+            elif n:
                 if progress is not None:
                     progress(None, _text("account-retry", delay=delay))
                 _wait(delay, cancel)
             log = _AccountLog()
             try:
-                return call_with(True, log)
+                result = call_with(True, log)
+                if retry_403:
+                    second.worked()
+                return result
             except YouTubeError:
                 raise
             except Exception as err:  # noqa: BLE001
+                if _is_cancel(err):
+                    raise  # whatever yt-dlp said before it
                 exc = err
             low = str(exc).lower()
             if log.says(ACCOUNT_EXPIRED) or error_kind(exc) == "cookies":
@@ -2203,6 +2338,8 @@ def _with_account(call_with: Callable[[bool, Any], Any], progress: Optional[Call
                 raise readable_error("signin-expired-import", exc) from exc
             if any(k in low for k in ACCOUNT_TROUBLE) or log.says(ACCOUNT_TROUBLE):
                 break
+            if n == 0 and second.first is None and _second_reason(exc) == "403":
+                continue
             if error_kind(exc) != "blocked":
                 kind = error_kind(exc)
                 if kind is None:
@@ -2220,14 +2357,18 @@ def _with_account(call_with: Callable[[bool, Any], Any], progress: Optional[Call
 def _download(call_with: Callable[[bool, Any], Any], progress: Optional[Callable[..., None]],
               cancel: Optional[Callable[[], None]], key: str) -> Any:
     """An import: anonymous first; a bot check goes on to the account (signing in first when there's none)."""
-    if not _account_on():
-        return _run(lambda: call_with(False, None), progress, update=True, cancel=cancel, key=key)
+    second, account = _SecondTry(), _account_on()
     try:
-        return _run(lambda: call_with(False, None), progress, update=True, cancel=cancel, key=key, wait_blocked=False)
-    except YouTubeError as err:
-        if getattr(err, "kind", None) != "blocked":
-            raise
-        return _with_account(call_with, progress, cancel, err)
+        try:
+            return _run(lambda: call_with(False, None), progress, update=True, cancel=cancel, key=key,
+                        wait_blocked=not account, second=second)
+        except YouTubeError as err:
+            if not account or getattr(err, "kind", None) != "blocked":
+                raise
+            return _with_account(call_with, progress, cancel, err, second)
+    except Exception as err:  # noqa: BLE001
+        second.mark(err)
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2375,30 +2516,33 @@ def resolve(item_or_url: Any, dest_dir: str, progress: Callable[..., None], canc
         "progress_hooks": [_hook(progress, cancel)],
     }
 
-    def call_with(account: bool, logger: Any) -> Dict[str, Any]:
-        def run() -> Dict[str, Any]:
+    tried: List[int] = []
+    folder = glob.escape(dest_dir)
+
+    def call_with(account: bool, logger: Any) -> Tuple[str, Dict[str, Any]]:
+        def run() -> Tuple[str, Dict[str, Any]]:
+            if tried:  # what a refused download left: yt-dlp would go on with it, perhaps in another format
+                for left in glob.glob(os.path.join(folder, "raw_audio.*")):
+                    _remove(left)
+            tried.append(1)
             with _ydl(ydl_audio_opts, account=account, logger=logger) as ydl:
-                return ydl.extract_info(url, download=True) or {}
+                info = ydl.extract_info(url, download=True) or {}
+            for d in info.get("requested_downloads") or []:
+                fp = d.get("filepath")
+                if fp and os.path.exists(fp):
+                    return fp, info
+            files = [w for w in glob.glob(os.path.join(folder, "raw_audio.*"))
+                     if not w.endswith((".vtt", ".part", ".ytdl", ".json"))]
+            if not files:
+                raise NoAudio("Couldn't download audio from that YouTube URL. Check that the URL is valid.")
+            return files[0], info
 
         return _cancellable(run, cancel)
 
-    info = _download(call_with, progress, cancel, _video_key(url))
-
-    raw = ""
-    for d in info.get("requested_downloads") or []:
-        fp = d.get("filepath")
-        if fp and os.path.exists(fp):
-            raw = fp
-            break
-    if not raw:
-        files = [w for w in glob.glob(os.path.join(dest_dir, "raw_audio.*"))
-                 if not w.endswith((".vtt", ".part", ".ytdl", ".json"))]
-        if not files:
-            raise NoAudio("Couldn't download audio from that YouTube URL. Check that the URL is valid.")
-        raw = files[0]
+    raw, info = _download(call_with, progress, cancel, _video_key(url))
 
     subtitles = []
-    for path in sorted(glob.glob(os.path.join(dest_dir, "raw_audio.*.vtt"))):
+    for path in sorted(glob.glob(os.path.join(folder, "raw_audio.*.vtt"))):
         m = re.search(r"\.([A-Za-z]{2,3}(?:-[A-Za-z0-9]+)*)\.vtt$", path)
         subtitles.append({"lang": m.group(1) if m else "und", "path": path, "kind": "subtitles"})
     return {"audio_path": raw, "video_path": None, "subtitles": subtitles, "metadata": _metadata(info, url)}
@@ -2457,8 +2601,8 @@ def fetch_video(item_or_url: Any, dest_dir: str, progress: Callable[..., None], 
 
         _cancellable(run, cancel)
     except Exception as exc:  # noqa: BLE001 - the stage falls back to the YouTube embed / thumbnail
-        if "cancel" in type(exc).__name__.lower():
-            raise  # the user cancelled the import (the app's cancel()), not a failed download
+        if _is_cancel(exc):
+            raise
         print(f"[Video Download Note] Using YouTube embed fallback: {exc}")
     path = _video_in(dest_dir)
     if path is None:

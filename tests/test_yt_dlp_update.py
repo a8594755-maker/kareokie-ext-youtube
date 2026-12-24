@@ -241,7 +241,7 @@ class UpdateTest(unittest.TestCase):
 
         def download(*args):
             self.assertEqual(main._active_version(), self.latest)
-            return {"requested_downloads": [{"filepath": str(output)}]}
+            return str(output), {}
 
         with io.TextIOWrapper(io.BytesIO(), encoding="cp1252") as log, redirect_stdout(log), \
              patch.object(main, "_latest_release", return_value=(self.latest, "yt-dlp-ejs")), \

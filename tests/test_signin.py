@@ -443,7 +443,7 @@ class AccountTest(SignInBase):
         self.host("zh-TW")
         with self.assertRaises(main.YouTubeError) as err:
             self.download()
-        self.assertEqual(self.calls, [False])  # no anonymous 5 / 15 / 30 s waits, no window, no account
+        self.assertEqual(self.calls, [False, False])  # the second try, no window, no account
         self.assertIsNone(self.browser.url)
         self.assertEqual(err.exception.kind, "signin-needed")
         self.assertEqual(type(err.exception).__name__, "YouTube 要求確認你不是機器人")
@@ -470,7 +470,7 @@ class AccountTest(SignInBase):
     def test_older_apps_open_the_sign_in_window_from_the_import(self):
         self.host(actions=False)
         self.assertEqual(self.download(), {"ok": True})  # the warning, the sign-in, then the account
-        self.assertEqual(self.calls, [False, True])
+        self.assertEqual(self.calls, [False, False, True])
         self.assertIn("<h1>Don’t sign in with your main account</h1>", self.browser.page)
 
     def test_other_errors_dont_use_the_account(self):
@@ -500,7 +500,7 @@ class AccountTest(SignInBase):
         self.calls.clear()
         with self.assertRaises(main.YouTubeError) as err:
             self.download()
-        self.assertEqual(self.calls, [False])
+        self.assertEqual(self.calls, [False, False])
         self.assertEqual(err.exception.kind, "account-paused")
         # 24 hours later it may be used again
         state = main._account_state()
@@ -536,7 +536,7 @@ class AccountTest(SignInBase):
         self.calls.clear()
         with self.assertRaises(main.YouTubeError) as err:
             self.download()
-        self.assertEqual((self.calls, err.exception.kind), ([False], "signin-expired"))
+        self.assertEqual((self.calls, err.exception.kind), ([False, False], "signin-expired"))
         # the button: the window opens (warning first), the kept profile is still signed in
         self.browser = FakeBrowser()
         self.cookies = [SIGNED_IN, SIGNED_IN]
@@ -568,10 +568,10 @@ class AccountTest(SignInBase):
         messages = []
         with self.assertRaises(main.YouTubeError) as err:
             self.download(lambda p, m: messages.append(m))
-        self.assertEqual(self.calls, [False])  # the account wasn't used
+        self.assertEqual(self.calls, [False, False])  # the account wasn't used
         self.assertEqual(type(err.exception).__name__, f"今天用帳號下載已達 {main.ACCOUNT_DAILY_CAP} 首")
         self.assertIn("建議今天先停，以免帳號被限制。如果仍要繼續", str(err.exception))
-        self.assertIn("請在跳出的 Chrome 視窗選擇今天先停或繼續", messages[0])
+        self.assertIn("請在跳出的 Chrome 視窗選擇今天先停或繼續", messages[1])
         page = self.browser.page
         self.assertIn(f"<h1>今天用帳號下載已達 {main.ACCOUNT_DAILY_CAP} 首</h1>", page)
         self.assertIn('value="stop" autofocus>今天先停（建議）', page)
@@ -584,12 +584,12 @@ class AccountTest(SignInBase):
         with self.assertRaises(main.YouTubeError) as err:
             self.download()
         self.assertEqual(err.exception.kind, "account-cap")
-        self.assertEqual(self.calls, [False])
+        self.assertEqual(self.calls, [False, False])
 
     def test_daily_cap_continue_holds_until_midnight(self):
         self.at_cap("continue")
         self.assertEqual(self.download(), {"ok": True})
-        self.assertEqual(self.calls, [False, True])
+        self.assertEqual(self.calls, [False, False, True])
         self.assertEqual(self.browser.went_to.rsplit("/", 1)[1], "done")
         self.assertEqual(main._account_state()["overCap"], main._today())
         # the rest of today: not asked again
@@ -612,7 +612,7 @@ class AccountTest(SignInBase):
         with self.assertRaises(main.YouTubeError) as err:
             self.download()
         self.assertEqual(err.exception.kind, "account-paused")
-        self.assertEqual(self.calls, [False])
+        self.assertEqual(self.calls, [False, False])
         self.assertIsNone(self.browser.url)
 
     def test_under_the_cap_nothing_is_asked(self):
@@ -634,7 +634,7 @@ class AccountTest(SignInBase):
 
         with self.assertRaises(Cancelled):
             self.download(cancel=cancel)
-        self.assertEqual(self.calls, [False])
+        self.assertEqual(self.calls, [False, False])
 
     def test_searches_metadata_and_music_videos_never_use_the_account(self):
         seen = []
