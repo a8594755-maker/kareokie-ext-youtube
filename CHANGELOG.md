@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.10 — not released
+## 1.0.10 — 2026-12-24
 
 - An import YouTube refuses (HTTP 403) waits 10 to 20 seconds, looks the video up again for a new file address and
   tries once more. The same after a "confirm you're not a bot" check, before the sign-in is offered. One second try per
