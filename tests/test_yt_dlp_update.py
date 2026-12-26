@@ -40,6 +40,18 @@ class PipProcessTest(unittest.TestCase):
                     self.assertEqual(main._run_pip([sys.executable, "-c", "pass"]).returncode, 0)
                     self.assertEqual(spawn.call_args.args[0][0], expected)
 
+    @unittest.skipUnless(sys.platform == "win32", "Windows Job Object launcher")
+    def test_windows_launcher_writes_no_bytecode_beside_the_apps_python(self):
+        """KAREOKIE 4.5 takes a __pycache__ in its Python's folder for damage and loads its engine again."""
+        with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as spawn:
+            self.assertEqual(main._run_pip([sys.executable, "-c", "pass"]).returncode, 0)
+        # the launcher itself, with its own switches: -I makes Python ignore the environment variable
+        args = spawn.call_args.args[0]
+        switches = args[:args.index("-c")]
+        said = subprocess.run([*switches, "-c", "import sys; print(sys.dont_write_bytecode)"],
+                              env=dict(os.environ, PYTHONDONTWRITEBYTECODE="1"), stdout=subprocess.PIPE, text=True)
+        self.assertEqual((said.returncode, said.stdout.strip()), (0, "True"))
+
     def test_pip_gets_eof_even_with_the_host_stdin_pipe_open(self):
         fake_pip = textwrap.dedent("""
             import os, sys

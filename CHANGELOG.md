@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.11 — 2026-12-26
+
+- Windows: installing a newer yt-dlp no longer leaves files in the folder of KAREOKIE's Python. KAREOKIE 4.5.0 took them
+  for damage and loaded its engine (about 380 MB) again at the next start.
+- Windows：安裝新版 yt-dlp 時，不會再在 KAREOKIE 的 Python 資料夾留下檔案。KAREOKIE 4.5.0 會把它們當成損壞，下次啟動時重新下載引擎（約 380 MB）。
+
 ## 1.0.10 — 2026-12-24
 
 - An import YouTube refuses (HTTP 403) waits 10 to 20 seconds, looks the video up again for a new file address and

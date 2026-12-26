@@ -260,7 +260,8 @@ def _run_windows_pip(cmd: List[str], env: Dict[str, str], output: Any,
         # Use the real interpreter for the gate so a venv redirector cannot spawn it before assignment.
         base = getattr(sys, "_base_executable", None)
         executable = base if base and os.path.isfile(base) else sys.executable
-        proc = subprocess.Popen([executable, "-I", "-S", "-c", launcher, *cmd], env=env,
+        # -B: with -I, Python ignores PYTHONDONTWRITEBYTECODE, and KAREOKIE 4.5 allows no new file beside its Python
+        proc = subprocess.Popen([executable, "-I", "-B", "-S", "-c", launcher, *cmd], env=env,
                                 stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
                                 creationflags=subprocess.CREATE_NO_WINDOW)
         assert proc.stdin is not None
