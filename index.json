@@ -5,7 +5,7 @@
     {
       "id": "youtube",
       "name": "YouTube",
-      "version": "1.0.10",
+      "version": "1.0.11",
       "description": "Search YouTube and import videos you have the rights to use (audio, music video and the uploader's subtitles), with yt-dlp.",
       "author": "kareokie-ext-youtube contributors",
       "homepage": "https://github.com/a8594755-maker/kareokie-ext-youtube",
@@ -32,9 +32,9 @@
         }
       },
       "official": false,
-      "downloadUrl": "https://github.com/a8594755-maker/kareokie-ext-youtube/releases/download/v1.0.10/kareokie-ext-youtube-1.0.10.kext",
-      "sha256": "352b5873fde9e863a1e085d2a6696628fa011980af7ff397e2500f0b23ad1300",
-      "size": 55661
+      "downloadUrl": "https://github.com/a8594755-maker/kareokie-ext-youtube/releases/download/v1.0.11/kareokie-ext-youtube-1.0.11.kext",
+      "sha256": "ac980b346dcea16fc6cdaa2dbe6d577a80424be21840393aed5a58aacb0b055b",
+      "size": 55897
     }
   ]
 }
